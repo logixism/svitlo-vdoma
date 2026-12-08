@@ -59,7 +59,7 @@ def power_on(
     gone = duration(restored - since)
     lines = [
         f"🟢 <b>Світло повернулося</b> о {clock(restored, restored)}",
-        f"⏱ Не було {gone} (з {clock(since, restored)})" if observed else f"⏱ Не було щонайменше {gone}",
+        f"⏱️ Не було {gone} (з {clock(since, restored)})" if observed else f"⏱️ Не було щонайменше {gone}",
         "",
     ]
     if official is None:

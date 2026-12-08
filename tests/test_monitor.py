@@ -164,7 +164,7 @@ async def test_outage_in_progress_at_first_start_is_not_dated_as_new(tmp_path):
     assert notifier.sent[0].startswith("🔴 <b>Світла немає</b> (помітили о 14:00)")
 
     await feed(make(tmp_path, notifier, FakeOfficial(EMERGENCY)), T0.replace(hour=15), "11")
-    assert "⏱ Не було щонайменше 1 год\n" in notifier.sent[1]
+    assert "⏱️ Не було щонайменше 1 год\n" in notifier.sent[1]
 
 
 async def test_first_start_with_power_on_then_outage_is_a_real_one(tmp_path):
