@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Protocol
+
+import httpx
+
+from . import messages
+from .official import AddressError, Announcement, OfficialError
+from .telegram import TelegramError
+
+log = logging.getLogger(__name__)
+
+
+class OfficialSource(Protocol):
+    async def current(self, at: datetime) -> Announcement | None: ...
+
+
+class Notifier(Protocol):
+    async def send(self, text: str) -> int: ...
+
+    async def edit(self, message_id: int, text: str) -> None: ...
+
+
+@dataclass
+class State:
+    """What survives a restart: the outage in progress, if any."""
+
+    off_since: datetime | None = None
+    message_id: int | None = None
+    official: Announcement | None = None
+
+    @classmethod
+    def load(cls, path: Path) -> State:
+        try:
+            data = json.loads(path.read_text())
+        except FileNotFoundError:
+            return cls()
+        return cls(
+            off_since=datetime.fromisoformat(data["off_since"]) if data.get("off_since") else None,
+            message_id=data.get("message_id"),
+            official=Announcement.from_dict(data["official"]) if data.get("official") else None,
+        )
+
+    def save(self, path: Path) -> None:
+        data = {
+            "off_since": self.off_since.isoformat() if self.off_since else None,
+            "message_id": self.message_id,
+            "official": self.official.to_dict() if self.official else None,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        os.replace(tmp, path)
+
+
+class Monitor:
+    """Turns ping results into outage reports.
+
+    Power is off after ``fail_threshold`` failed checks in a row, dated by the first of them; it is
+    back after ``recover_threshold`` successful checks in a row, dated by the first of those.
+    """
+
+    def __init__(
+        self,
+        notifier: Notifier,
+        official: OfficialSource,
+        state_path: Path,
+        *,
+        fail_threshold: int,
+        recover_threshold: int,
+        tolerance: timedelta,
+        official_poll_interval: timedelta,
+    ) -> None:
+        self._notifier = notifier
+        self._official = official
+        self._state_path = state_path
+        self._fail_threshold = fail_threshold
+        self._recover_threshold = recover_threshold
+        self._tolerance = tolerance
+        self._poll = official_poll_interval
+        self.state = State.load(state_path)
+        self._streak = 0
+        self._streak_start: datetime | None = None
+        self._official_checked: datetime | None = None
+
+    @property
+    def power_off(self) -> bool:
+        return self.state.off_since is not None
+
+    async def observe(self, alive: bool, at: datetime) -> None:
+        if alive != self.power_off:
+            # The check agrees with the current state: nothing is changing.
+            self._streak = 0
+            if self.power_off:
+                await self._refresh_official(at)
+            return
+        if self._streak == 0:
+            self._streak_start = at
+        self._streak += 1
+        start = self._streak_start or at
+        if not self.power_off and self._streak >= self._fail_threshold:
+            await self._went_off(start, at)
+        elif self.power_off and self._streak >= self._recover_threshold:
+            await self._came_back(start, at)
+
+    async def _went_off(self, since: datetime, at: datetime) -> None:
+        self._streak = 0
+        self._official_checked = at
+        _, official = await self._fetch_official(at)
+        self.state = State(off_since=since, official=official)
+        self.state.save(self._state_path)
+        log.info("power off since %s, official: %s", since.isoformat(), official)
+        try:
+            self.state.message_id = await self._notifier.send(messages.power_off(since, official))
+        except TelegramError:
+            log.exception("could not report the outage")
+            return
+        self.state.save(self._state_path)
+
+    async def _came_back(self, restored: datetime, at: datetime) -> None:
+        self._streak = 0
+        ok, found = await self._fetch_official(at)
+        official = found if ok and found is not None else self.state.official
+        since = self.state.off_since or restored
+        self.state = State()
+        self.state.save(self._state_path)
+        log.info("power back at %s after %s", restored.isoformat(), restored - since)
+        try:
+            await self._notifier.send(messages.power_on(since, restored, official, self._tolerance))
+        except TelegramError:
+            log.exception("could not report the restore")
+
+    async def _refresh_official(self, at: datetime) -> None:
+        """While power is off, pick up an announcement posted late, or a new planned end."""
+        if self._official_checked is not None and at - self._official_checked < self._poll:
+            return
+        self._official_checked = at
+        ok, found = await self._fetch_official(at)
+        if not ok or found is None or found == self.state.official or self.state.off_since is None:
+            return
+        log.info("official info updated: %s", found)
+        self.state.official = found
+        self.state.save(self._state_path)
+        if self.state.message_id is not None:
+            try:
+                await self._notifier.edit(self.state.message_id, messages.power_off(self.state.off_since, found))
+            except TelegramError:
+                log.exception("could not update the outage message")
+
+    async def _fetch_official(self, at: datetime) -> tuple[bool, Announcement | None]:
+        try:
+            return True, await self._official.current(at)
+        except (httpx.HTTPError, OfficialError, AddressError) as exc:
+            log.warning("official source unavailable: %s", exc)
+            return False, None

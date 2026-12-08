@@ -1,0 +1,64 @@
+from datetime import datetime, timedelta
+from html import escape
+
+from . import KYIV
+from .official import Announcement
+
+
+def duration(span: timedelta) -> str:
+    minutes = max(0, round(span.total_seconds() / 60))
+    if minutes == 0:
+        return "менше хвилини"
+    days, rest = divmod(minutes, 24 * 60)
+    hours, mins = divmod(rest, 60)
+    parts = [f"{days} д"] if days else []
+    if hours:
+        parts.append(f"{hours} год")
+    if mins and not days:
+        parts.append(f"{mins} хв")
+    return " ".join(parts)
+
+
+def clock(moment: datetime, ref: datetime) -> str:
+    """``HH:MM``, with the date when it is not the day of ``ref``."""
+    local = moment.astimezone(KYIV)
+    if local.date() == ref.astimezone(KYIV).date():
+        return local.strftime("%H:%M")
+    return local.strftime("%d.%m %H:%M")
+
+
+def _official_lines(official: Announcement | None, ref: datetime) -> list[str]:
+    if official is None:
+        return ["🔎 Офіційних даних поки немає"]
+    lines = [f"📋 <b>Офіційно:</b> {escape(official.title)}"]
+    if official.planned_end:
+        lines.append(f"⏳ Обіцяють увімкнути о {clock(official.planned_end, ref)}")
+    else:
+        lines.append("⏳ Час увімкнення не вказано")
+    return lines
+
+
+def power_off(since: datetime, official: Announcement | None) -> str:
+    return "\n".join([f"🔴 <b>Світло зникло</b> о {clock(since, since)}", "", *_official_lines(official, since)])
+
+
+def power_on(since: datetime, restored: datetime, official: Announcement | None, tolerance: timedelta) -> str:
+    lines = [
+        f"🟢 <b>Світло повернулося</b> о {clock(restored, restored)}",
+        f"⏱ Не було {duration(restored - since)} (з {clock(since, restored)})",
+        "",
+    ]
+    if official is None:
+        lines.append("ℹ️ Офіційно відключення не оголошували")
+    elif official.planned_end is None:
+        lines.append("ℹ️ Офіційного часу увімкнення не було")
+    else:
+        promised = clock(official.planned_end, restored)
+        delta = restored - official.planned_end
+        if abs(delta) <= tolerance:
+            lines.append(f"👌 Вчасно, як і обіцяли ({promised})")
+        elif delta < timedelta(0):
+            lines.append(f"🚀 Раніше, ніж обіцяли ({promised}), на {duration(-delta)}")
+        else:
+            lines.append(f"🐢 Пізніше, ніж обіцяли ({promised}), на {duration(delta)}")
+    return "\n".join(lines)

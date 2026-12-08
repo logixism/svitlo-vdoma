@@ -1,0 +1,27 @@
+[project]
+name = "svitlo-vdoma"
+version = "0.1.0"
+description = "Power outage monitor for Kharkiv: pings home, checks official outages, posts to Telegram"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28",
+    "tzdata>=2024.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["svitlo"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
