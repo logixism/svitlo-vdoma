@@ -7,6 +7,7 @@ from svitlo import KYIV
 from svitlo.messages import duration, power_on
 from svitlo.monitor import Monitor, State
 from svitlo.official import Announcement
+from svitlo.proxies import ProxiesFailed
 
 T0 = datetime(2026, 12, 8, 13, 0, tzinfo=KYIV)
 STEP = timedelta(seconds=30)
@@ -33,13 +34,13 @@ class FakeNotifier:
 
 
 class FakeOfficial:
-    def __init__(self, current: Announcement | None = None, broken: bool = False) -> None:
+    def __init__(self, current: Announcement | None = None, error: Exception | None = None) -> None:
         self.value = current
-        self.broken = broken
+        self.error = error
 
     async def current(self, at: datetime) -> Announcement | None:
-        if self.broken:
-            raise httpx.ConnectError("1562 down")
+        if self.error is not None:
+            raise self.error
         return self.value
 
 
@@ -123,7 +124,7 @@ async def test_outage_survives_restart(tmp_path):
 
 async def test_official_source_down_does_not_block_reports(tmp_path):
     notifier = FakeNotifier()
-    monitor = make(tmp_path, notifier, FakeOfficial(broken=True))
+    monitor = make(tmp_path, notifier, FakeOfficial(error=httpx.ConnectError("1562 down")))
     await feed(monitor, T0, "000")
     await feed(monitor, T0.replace(hour=13, minute=45), "11")
     assert "Офіційних даних поки немає" in notifier.sent[0]
@@ -171,3 +172,38 @@ async def test_first_start_with_power_on_then_outage_is_a_real_one(tmp_path):
     at = await feed(make(tmp_path, notifier, FakeOfficial(), fresh=True), T0, "1")
     await feed(make(tmp_path, notifier, FakeOfficial(), fresh=True), at, "000")  # restarted meanwhile
     assert notifier.sent[0].startswith("🔴 <b>Світло зникло</b> о 13:00")
+
+
+async def test_proxy_failure_is_marked_and_cleared_when_data_arrives(tmp_path):
+    notifier, official = FakeNotifier(), FakeOfficial(error=ProxiesFailed("no proxy"))
+    monitor = make(tmp_path, notifier, official)
+    at = await feed(monitor, T0, "000")
+    assert notifier.sent[0].endswith("🔎 Офіційних даних поки немає (проксі)")
+
+    official.error, official.value = None, EMERGENCY
+    await feed(monitor, at + timedelta(minutes=2), "0")
+    assert "(проксі)" not in notifier.edits[-1][1]
+    assert "Обіцяють увімкнути о 15:10" in notifier.edits[-1][1]
+
+
+async def test_proxy_failure_after_no_data_marks_the_message_until_reachable(tmp_path):
+    notifier, official = FakeNotifier(), FakeOfficial()
+    monitor = make(tmp_path, notifier, official)
+    at = await feed(monitor, T0, "000")
+    assert notifier.sent[0].endswith("🔎 Офіційних даних поки немає")
+
+    official.error = ProxiesFailed("no proxy")
+    at = await feed(monitor, at + timedelta(minutes=2), "0")
+    assert notifier.edits[-1][1].endswith("(проксі)")
+
+    official.error = None  # reachable again, still nothing announced
+    await feed(monitor, at + timedelta(minutes=2), "0")
+    assert notifier.edits[-1][1].endswith("🔎 Офіційних даних поки немає")
+
+
+async def test_restore_without_any_official_data_blames_proxies(tmp_path):
+    notifier = FakeNotifier()
+    monitor = make(tmp_path, notifier, FakeOfficial(error=ProxiesFailed("no proxy")))
+    await feed(monitor, T0, "000")
+    await feed(monitor, T0.replace(hour=14), "11")
+    assert notifier.sent[1].endswith("ℹ️ Офіційних даних немає (проксі)")

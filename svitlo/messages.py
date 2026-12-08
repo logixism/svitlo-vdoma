@@ -27,9 +27,9 @@ def clock(moment: datetime, ref: datetime) -> str:
     return local.strftime("%d.%m %H:%M")
 
 
-def _official_lines(official: Announcement | None, ref: datetime) -> list[str]:
+def _official_lines(official: Announcement | None, ref: datetime, proxies_failed: bool) -> list[str]:
     if official is None:
-        return ["🔎 Офіційних даних поки немає"]
+        return ["🔎 Офіційних даних поки немає" + (" (проксі)" if proxies_failed else "")]
     lines = [f"📋 <b>Офіційно:</b> {escape(official.title)}"]
     if official.planned_end:
         lines.append(f"⏳ Обіцяють увімкнути о {clock(official.planned_end, ref)}")
@@ -38,17 +38,23 @@ def _official_lines(official: Announcement | None, ref: datetime) -> list[str]:
     return lines
 
 
-def power_off(since: datetime, official: Announcement | None, observed: bool = True) -> str:
-    """``observed`` is False when the outage was already on when monitoring started."""
+def power_off(since: datetime, official: Announcement | None, observed: bool = True, proxies_failed: bool = False) -> str:
+    """``observed`` is False when the outage was already on when monitoring started;
+    ``proxies_failed`` marks missing official data as a proxy problem."""
     if observed:
         head = f"🔴 <b>Світло зникло</b> о {clock(since, since)}"
     else:
         head = f"🔴 <b>Світла немає</b> (помітили о {clock(since, since)})"
-    return "\n".join([head, "", *_official_lines(official, since)])
+    return "\n".join([head, "", *_official_lines(official, since, proxies_failed)])
 
 
 def power_on(
-    since: datetime, restored: datetime, official: Announcement | None, tolerance: timedelta, observed: bool = True
+    since: datetime,
+    restored: datetime,
+    official: Announcement | None,
+    tolerance: timedelta,
+    observed: bool = True,
+    proxies_failed: bool = False,
 ) -> str:
     gone = duration(restored - since)
     lines = [
@@ -57,7 +63,7 @@ def power_on(
         "",
     ]
     if official is None:
-        lines.append("ℹ️ Офіційно відключення не оголошували")
+        lines.append("ℹ️ Офіційних даних немає (проксі)" if proxies_failed else "ℹ️ Офіційно відключення не оголошували")
     elif official.planned_end is None:
         lines.append("ℹ️ Офіційного часу увімкнення не було")
     else:

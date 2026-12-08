@@ -66,6 +66,10 @@ def _new_client(proxy: str) -> httpx.AsyncClient:
     return httpx.AsyncClient(proxy=proxy, timeout=PROXY_TIMEOUT)
 
 
+class ProxiesFailed(OfficialError):
+    """1562 is blocked here and no proxy got through."""
+
+
 class AutoRoute:
     def __init__(
         self,
@@ -113,7 +117,7 @@ class AutoRoute:
                 await self._drop(proxy, "blocked by 1562")
                 continue
             return resp
-        raise OfficialError(f"1562: {self._attempts} proxies failed in a row")
+        raise ProxiesFailed(f"1562: {self._attempts} proxies failed in a row")
 
     async def maintain(self) -> None:
         """Keep the pool fresh while 1562 blocks direct requests; run as a background task."""
@@ -173,7 +177,7 @@ class AutoRoute:
         if not self._pool:
             await self.refresh()
         if not self._pool:
-            raise OfficialError("1562: no working Ukrainian proxy right now")
+            raise ProxiesFailed("1562: no working Ukrainian proxy right now")
         return self._pool[0]
 
     def _client(self, proxy: str) -> httpx.AsyncClient:
