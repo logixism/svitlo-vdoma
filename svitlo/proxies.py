@@ -44,6 +44,7 @@ PROBE_MARK = "typeahead2"
 # Proxies are slow to transfer but quick to refuse: a dead one is dropped after 10 s, not 30.
 PROXY_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 PROBE_TIMEOUT = 15.0
+REQUEST_DEADLINE = 45.0
 _PROXY_RE = re.compile(r"(https?|socks5)://([\w.\-]+):(\d{2,5})")
 
 
@@ -92,7 +93,7 @@ class AutoRoute:
         self._direct_blocked_at: float | None = None
         self._pool: list[str] = []
         self._clients: dict[str, httpx.AsyncClient] = {}
-        self._refresh_lock = asyncio.Lock()
+        self._refreshing: asyncio.Task[None] | None = None
         self._refreshed_at: float | None = None
 
     @property
@@ -109,7 +110,9 @@ class AutoRoute:
         for _ in range(self._attempts):
             proxy = await self._best()
             try:
-                resp = await self._client(proxy).request(method, url, **kwargs)
+                # httpx timeouts don't cover every stall of a broken proxy (SOCKS handshakes): hard cap.
+                async with asyncio.timeout(REQUEST_DEADLINE):
+                    resp = await self._client(proxy).request(method, url, **kwargs)
             except Exception as exc:  # free proxies fail in every way (socksio garbage, TLS, resets)
                 await self._drop(proxy, f"{type(exc).__name__}: {exc}")
                 continue
@@ -134,35 +137,51 @@ class AutoRoute:
             await asyncio.sleep(self._refresh_every)
 
     async def refresh(self, max_age: float | None = None) -> None:
-        """Re-probe the lists when the pool is empty (at most every ``min_refresh_gap``) or older than ``max_age``."""
-        async with self._refresh_lock:
-            now = time.monotonic()
-            if self._refreshed_at is not None:
-                age = now - self._refreshed_at
-                if self._pool and (max_age is None or age < max_age):
-                    return
-                if not self._pool and age < self._min_refresh_gap:
-                    return
-            self._refreshed_at = now
-            candidates = await self._candidates()
-            gate = asyncio.Semaphore(self._concurrency)
+        """Re-probe the lists when the pool is empty (at most every ``min_refresh_gap``) or older than ``max_age``.
 
-            async def timed(proxy: str) -> tuple[float, str] | None:
-                async with gate:
-                    started = time.monotonic()
-                    works = await self._works(proxy)
-                    return (time.monotonic() - started, proxy) if works else None
-
-            results = await asyncio.gather(*(timed(p) for p in candidates))
-            self._pool = [proxy for _, proxy in sorted(r for r in results if r is not None)]
-            for proxy in set(self._clients) - set(self._pool):
-                await self._clients.pop(proxy).aclose()
-            log.info("proxy pool: %d of %d Ukrainian proxies reach 1562", len(self._pool), len(candidates))
+        The rebuild runs as its own task: a caller giving up (deadline) doesn't abort it, and
+        concurrent callers wait for the same one.
+        """
+        task = self._refreshing
+        if task is None or task.done():
+            if not self._stale(max_age):
+                return
+            self._refreshed_at = time.monotonic()
+            task = self._refreshing = asyncio.create_task(self._rebuild())
+        await asyncio.shield(task)
 
     async def aclose(self) -> None:
+        if self._refreshing is not None:
+            self._refreshing.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._refreshing
         for client in self._clients.values():
             await client.aclose()
         self._clients.clear()
+
+    def _stale(self, max_age: float | None) -> bool:
+        if self._refreshed_at is None:
+            return True
+        age = time.monotonic() - self._refreshed_at
+        if self._pool:
+            return max_age is not None and age >= max_age
+        return age >= self._min_refresh_gap
+
+    async def _rebuild(self) -> None:
+        candidates = await self._candidates()
+        gate = asyncio.Semaphore(self._concurrency)
+
+        async def timed(proxy: str) -> tuple[float, str] | None:
+            async with gate:
+                started = time.monotonic()
+                works = await self._works(proxy)
+                return (time.monotonic() - started, proxy) if works else None
+
+        results = await asyncio.gather(*(timed(p) for p in candidates))
+        self._pool = [proxy for _, proxy in sorted(r for r in results if r is not None)]
+        for proxy in set(self._clients) - set(self._pool):
+            await self._clients.pop(proxy).aclose()
+        log.info("proxy pool: %d of %d Ukrainian proxies reach 1562", len(self._pool), len(candidates))
 
     def _direct_allowed(self) -> bool:
         blocked = self._direct_blocked_at
@@ -206,8 +225,8 @@ class AutoRoute:
 
     async def _works(self, proxy: str) -> bool:
         try:
-            async with self._new_client(proxy) as client:
-                resp = await client.request(**PROBE, timeout=PROBE_TIMEOUT)
+            async with asyncio.timeout(PROBE_TIMEOUT), self._new_client(proxy) as client:
+                resp = await client.request(**PROBE)
         except Exception:  # same: any failure means this proxy doesn't work
             return False
         return resp.status_code == 200 and PROBE_MARK in resp.text

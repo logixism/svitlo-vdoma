@@ -14,6 +14,7 @@ building, with the start time and the planned end ("Заплановано"). No
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import re
@@ -288,10 +289,12 @@ class AddressOutages:
         self._street = street
         self._house = house
         self.address: Address | None = None
+        self._resolving = asyncio.Lock()
 
     async def resolve(self) -> Address:
-        if self.address is None:
-            self.address = await self._dispatch.resolve(self._street, self._house)
+        async with self._resolving:  # startup check and first outage may ask at once
+            if self.address is None:
+                self.address = await self._dispatch.resolve(self._street, self._house)
         return self.address
 
     async def current(self, at: datetime) -> Announcement | None:

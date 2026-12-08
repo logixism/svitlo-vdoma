@@ -28,12 +28,6 @@ log = logging.getLogger("svitlo")
 async def run(cfg: Config) -> None:
     async with httpx.AsyncClient(timeout=20) as http, open_route(cfg.official_proxy, http) as route:
         official = AddressOutages(Dispatch1562(route), cfg.street, cfg.house)
-        try:
-            address = await official.resolve()
-            log.info("address: %s (street %d, house %d)", address.label, address.street.id, address.house.id)
-        except (httpx.HTTPError, OfficialError) as exc:
-            log.warning("1562 unavailable at startup, will retry during outages: %s", exc)
-        prober = Prober(cfg.target_host, cfg.target_tcp_ports)
         monitor = Monitor(
             Telegram(http, cfg.bot_token, cfg.chat_id),
             official,
@@ -43,17 +37,36 @@ async def run(cfg: Config) -> None:
             tolerance=cfg.on_time_tolerance,
             official_poll_interval=cfg.official_poll_interval,
         )
-        log.info("watching %s every %gs; power is %s", cfg.target_host, cfg.check_interval, "off" if monitor.power_off else "on")
-        loop = asyncio.get_running_loop()
-        while True:
-            started = loop.time()
-            at = datetime.now(KYIV)
-            alive = await prober.target_up()
-            if alive or await prober.internet_up():
-                await monitor.observe(alive, at)
-            else:
-                log.warning("the monitor itself is offline; check skipped")
-            await asyncio.sleep(max(0.0, cfg.check_interval - (loop.time() - started)))
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(check_address(official))
+                tasks.create_task(watch(cfg, monitor))
+        except* AddressError as group:
+            raise group.exceptions[0] from None
+
+
+async def check_address(official: AddressOutages) -> None:
+    """Through proxies this can take minutes, so pings don't wait for it; a wrong address stops the monitor."""
+    try:
+        address = await official.resolve()
+        log.info("address: %s (street %d, house %d)", address.label, address.street.id, address.house.id)
+    except (httpx.HTTPError, OfficialError) as exc:
+        log.warning("1562 unavailable at startup, will retry during outages: %s", exc)
+
+
+async def watch(cfg: Config, monitor: Monitor) -> None:
+    prober = Prober(cfg.target_host, cfg.target_tcp_ports)
+    log.info("watching %s every %gs; power is %s", cfg.target_host, cfg.check_interval, "off" if monitor.power_off else "on")
+    loop = asyncio.get_running_loop()
+    while True:
+        started = loop.time()
+        at = datetime.now(KYIV)
+        alive = await prober.target_up()
+        if alive or await prober.internet_up():
+            await monitor.observe(alive, at)
+        else:
+            log.warning("the monitor itself is offline; check skipped")
+        await asyncio.sleep(max(0.0, cfg.check_interval - (loop.time() - started)))
 
 
 async def lookup(street: str, house: str | None) -> int:
