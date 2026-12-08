@@ -183,7 +183,9 @@ def street_key(name: str) -> str:
 
 
 def house_key(name: str) -> str:
-    return re.sub(r"[\s\-]", "", name.lower()).translate(_HOUSE_LETTERS)
+    """``"176 Kop.10"`` (sic, Latin), ``"176 корп. 10"`` and ``"176 к10"`` are the same building."""
+    key = re.sub(r"(?:корпус|корп|кор)\.?", "к", name.lower().translate(_HOUSE_LETTERS))
+    return re.sub(r"[\s\-.]", "", key)
 
 
 def match_streets(streets: tuple[Street, ...] | list[Street], query: str) -> list[Street]:
