@@ -23,6 +23,8 @@ class Config:
     on_time_tolerance: timedelta
     official_poll_interval: timedelta
     state_file: Path
+    # 1562 answers only Ukrainian visitors: from abroad its requests go through this proxy.
+    official_proxy: str | None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> "Config":
@@ -62,4 +64,5 @@ class Config:
             on_time_tolerance=timedelta(minutes=number("ON_TIME_TOLERANCE_MINUTES", 10, 0)),
             official_poll_interval=timedelta(seconds=number("OFFICIAL_POLL_SECONDS", 120, 30)),
             state_file=Path(env.get("STATE_FILE", "").strip() or "state.json"),
+            official_proxy=env.get("OFFICIAL_PROXY", "").strip() or None,
         )

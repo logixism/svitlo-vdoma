@@ -7,6 +7,7 @@
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from datetime import datetime
@@ -24,8 +25,11 @@ log = logging.getLogger("svitlo")
 
 
 async def run(cfg: Config) -> None:
-    async with httpx.AsyncClient(timeout=20) as http:
-        official = AddressOutages(Dispatch1562(http), cfg.street, cfg.house)
+    async with (
+        httpx.AsyncClient(timeout=20) as http,
+        httpx.AsyncClient(timeout=20, proxy=cfg.official_proxy) as official_http,
+    ):
+        official = AddressOutages(Dispatch1562(official_http), cfg.street, cfg.house)
         try:
             address = await official.resolve()
             log.info("address: %s (street %d, house %d)", address.label, address.street.id, address.house.id)
@@ -55,7 +59,7 @@ async def run(cfg: Config) -> None:
 
 
 async def lookup(street: str, house: str | None) -> int:
-    async with httpx.AsyncClient(timeout=20) as http:
+    async with httpx.AsyncClient(timeout=20, proxy=os.environ.get("OFFICIAL_PROXY", "").strip() or None) as http:
         dispatch = Dispatch1562(http)
         streets = match_streets((await dispatch.directory()).streets, street)
         if not streets:
