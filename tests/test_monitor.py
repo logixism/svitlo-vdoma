@@ -5,7 +5,7 @@ import pytest
 
 from svitlo import KYIV
 from svitlo.messages import duration, power_on
-from svitlo.monitor import Monitor
+from svitlo.monitor import Monitor, State
 from svitlo.official import Announcement
 
 T0 = datetime(2026, 12, 8, 13, 0, tzinfo=KYIV)
@@ -43,11 +43,15 @@ class FakeOfficial:
         return self.value
 
 
-def make(tmp_path, notifier, official) -> Monitor:
+def make(tmp_path, notifier, official, *, fresh: bool = False) -> Monitor:
+    """A monitor that has run before (power was on), or a ``fresh`` first install."""
+    path = tmp_path / "state.json"
+    if not fresh and not path.exists():
+        State().save(path)
     return Monitor(
         notifier,
         official,
-        tmp_path / "state.json",
+        path,
         fail_threshold=3,
         recover_threshold=2,
         tolerance=timedelta(minutes=10),
@@ -151,3 +155,19 @@ def test_restore_verdict_uses_tolerance(restored, expected):
 )
 def test_duration(span, expected):
     assert duration(span) == expected
+
+
+async def test_outage_in_progress_at_first_start_is_not_dated_as_new(tmp_path):
+    notifier = FakeNotifier()
+    await feed(make(tmp_path, notifier, FakeOfficial(EMERGENCY), fresh=True), T0.replace(hour=14), "000")
+    assert notifier.sent[0].startswith("🔴 <b>Світла немає</b> (помітили о 14:00)")
+
+    await feed(make(tmp_path, notifier, FakeOfficial(EMERGENCY)), T0.replace(hour=15), "11")
+    assert "⏱ Не було щонайменше 1 год\n" in notifier.sent[1]
+
+
+async def test_first_start_with_power_on_then_outage_is_a_real_one(tmp_path):
+    notifier = FakeNotifier()
+    at = await feed(make(tmp_path, notifier, FakeOfficial(), fresh=True), T0, "1")
+    await feed(make(tmp_path, notifier, FakeOfficial(), fresh=True), at, "000")  # restarted meanwhile
+    assert notifier.sent[0].startswith("🔴 <b>Світло зникло</b> о 13:00")

@@ -38,14 +38,22 @@ def _official_lines(official: Announcement | None, ref: datetime) -> list[str]:
     return lines
 
 
-def power_off(since: datetime, official: Announcement | None) -> str:
-    return "\n".join([f"🔴 <b>Світло зникло</b> о {clock(since, since)}", "", *_official_lines(official, since)])
+def power_off(since: datetime, official: Announcement | None, observed: bool = True) -> str:
+    """``observed`` is False when the outage was already on when monitoring started."""
+    if observed:
+        head = f"🔴 <b>Світло зникло</b> о {clock(since, since)}"
+    else:
+        head = f"🔴 <b>Світла немає</b> (помітили о {clock(since, since)})"
+    return "\n".join([head, "", *_official_lines(official, since)])
 
 
-def power_on(since: datetime, restored: datetime, official: Announcement | None, tolerance: timedelta) -> str:
+def power_on(
+    since: datetime, restored: datetime, official: Announcement | None, tolerance: timedelta, observed: bool = True
+) -> str:
+    gone = duration(restored - since)
     lines = [
         f"🟢 <b>Світло повернулося</b> о {clock(restored, restored)}",
-        f"⏱ Не було {duration(restored - since)} (з {clock(since, restored)})",
+        f"⏱ Не було {gone} (з {clock(since, restored)})" if observed else f"⏱ Не було щонайменше {gone}",
         "",
     ]
     if official is None:

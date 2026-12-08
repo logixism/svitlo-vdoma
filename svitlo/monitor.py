@@ -34,17 +34,20 @@ class State:
     off_since: datetime | None = None
     message_id: int | None = None
     official: Announcement | None = None
+    # False when the outage was already on at the very first start: off_since is when it was found.
+    observed: bool = True
 
     @classmethod
-    def load(cls, path: Path) -> State:
+    def load(cls, path: Path) -> State | None:
         try:
             data = json.loads(path.read_text())
         except FileNotFoundError:
-            return cls()
+            return None
         return cls(
             off_since=datetime.fromisoformat(data["off_since"]) if data.get("off_since") else None,
             message_id=data.get("message_id"),
             official=Announcement.from_dict(data["official"]) if data.get("official") else None,
+            observed=data.get("observed", True),
         )
 
     def save(self, path: Path) -> None:
@@ -52,6 +55,7 @@ class State:
             "off_since": self.off_since.isoformat() if self.off_since else None,
             "message_id": self.message_id,
             "official": self.official.to_dict() if self.official else None,
+            "observed": self.observed,
         }
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
@@ -63,7 +67,8 @@ class Monitor:
     """Turns ping results into outage reports.
 
     Power is off after ``fail_threshold`` failed checks in a row, dated by the first of them; it is
-    back after ``recover_threshold`` successful checks in a row, dated by the first of those.
+    back after ``recover_threshold`` successful checks in a row, dated by the first of those. On
+    the very first start (no state file) an outage already in progress is reported as such.
     """
 
     def __init__(
@@ -84,7 +89,9 @@ class Monitor:
         self._recover_threshold = recover_threshold
         self._tolerance = tolerance
         self._poll = official_poll_interval
-        self.state = State.load(state_path)
+        loaded = State.load(state_path)
+        self._first_run = loaded is None
+        self.state = loaded or State()
         self._streak = 0
         self._streak_start: datetime | None = None
         self._official_checked: datetime | None = None
@@ -97,6 +104,9 @@ class Monitor:
         if alive != self.power_off:
             # The check agrees with the current state: nothing is changing.
             self._streak = 0
+            if self._first_run:
+                self._first_run = False
+                self.state.save(self._state_path)
             if self.power_off:
                 await self._refresh_official(at)
             return
@@ -113,11 +123,12 @@ class Monitor:
         self._streak = 0
         self._official_checked = at
         _, official = await self._fetch_official(at)
-        self.state = State(off_since=since, official=official)
+        self.state = State(off_since=since, official=official, observed=not self._first_run)
+        self._first_run = False
         self.state.save(self._state_path)
         log.info("power off since %s, official: %s", since.isoformat(), official)
         try:
-            self.state.message_id = await self._notifier.send(messages.power_off(since, official))
+            self.state.message_id = await self._notifier.send(messages.power_off(since, official, self.state.observed))
         except TelegramError:
             log.exception("could not report the outage")
             return
@@ -128,11 +139,12 @@ class Monitor:
         ok, found = await self._fetch_official(at)
         official = found if ok and found is not None else self.state.official
         since = self.state.off_since or restored
+        observed = self.state.observed
         self.state = State()
         self.state.save(self._state_path)
         log.info("power back at %s after %s", restored.isoformat(), restored - since)
         try:
-            await self._notifier.send(messages.power_on(since, restored, official, self._tolerance))
+            await self._notifier.send(messages.power_on(since, restored, official, self._tolerance, observed))
         except TelegramError:
             log.exception("could not report the restore")
 
@@ -149,7 +161,8 @@ class Monitor:
         self.state.save(self._state_path)
         if self.state.message_id is not None:
             try:
-                await self._notifier.edit(self.state.message_id, messages.power_off(self.state.off_since, found))
+                text = messages.power_off(self.state.off_since, found, self.state.observed)
+                await self._notifier.edit(self.state.message_id, text)
             except TelegramError:
                 log.exception("could not update the outage message")
 
