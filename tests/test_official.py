@@ -67,10 +67,15 @@ def test_house_matching_ignores_dash_case_and_latin(query):
     assert house is not None and house.name == "6-В"
 
 
-@pytest.mark.parametrize("query", ["176 корп 10", "176 корп. 10", "176 к.10", "176 Kop.10"])
+@pytest.mark.parametrize("query", ["176 корп 10", "176 корп. 10", "176 к.10", "176 Kop.10", "176/10"])
 def test_house_matching_understands_corpus(query):
     houses = [House(47154, "176"), House(9239, "176 Kop.11"), House(23617, "176 Kop.10"), House(1, "174-К")]
     assert match_house(houses, query) == House(23617, "176 Kop.10")
+
+
+def test_real_slash_house_wins_over_corpus():
+    houses = [House(1, "10 Kop.2"), House(2, "10/2")]
+    assert match_house(houses, "10/2") == House(2, "10/2")
 
 
 def _transport(requests: list[httpx.Request]) -> httpx.MockTransport:

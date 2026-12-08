@@ -198,8 +198,14 @@ def match_streets(streets: tuple[Street, ...] | list[Street], query: str) -> lis
 
 
 def match_house(houses: list[House], query: str) -> House | None:
-    key = house_key(query)
-    return next((h for h in houses if house_key(h.name) == key), None)
+    """The house named ``query``; "176/10" also finds "176 корп. 10" when there is no 176/10."""
+    keys = [house_key(query)]
+    if (corpus := re.fullmatch(r"\s*([^/]+?)\s*/\s*(\d+)\s*", query)) is not None:
+        keys.append(house_key(f"{corpus.group(1)} к{corpus.group(2)}"))
+    for key in keys:
+        if (house := next((h for h in houses if house_key(h.name) == key), None)) is not None:
+            return house
+    return None
 
 
 # Client
