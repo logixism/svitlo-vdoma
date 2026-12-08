@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -15,6 +16,9 @@ from .official import AddressError, Announcement, OfficialError
 from .telegram import TelegramError
 
 log = logging.getLogger(__name__)
+
+# A slow official source (free proxies) must not hold up the pings for long.
+OFFICIAL_DEADLINE = 90.0
 
 
 class OfficialSource(Protocol):
@@ -167,8 +171,10 @@ class Monitor:
                 log.exception("could not update the outage message")
 
     async def _fetch_official(self, at: datetime) -> tuple[bool, Announcement | None]:
+        """Never longer than ``OFFICIAL_DEADLINE``: pings wait for it."""
         try:
-            return True, await self._official.current(at)
-        except (httpx.HTTPError, OfficialError, AddressError) as exc:
-            log.warning("official source unavailable: %s", exc)
+            async with asyncio.timeout(OFFICIAL_DEADLINE):
+                return True, await self._official.current(at)
+        except (httpx.HTTPError, OfficialError, AddressError, TimeoutError) as exc:
+            log.warning("official source unavailable: %s", exc or type(exc).__name__)
             return False, None

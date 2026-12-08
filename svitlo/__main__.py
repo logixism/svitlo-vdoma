@@ -18,6 +18,7 @@ from . import KYIV
 from .config import Config, ConfigError
 from .monitor import Monitor
 from .official import AddressError, AddressOutages, Dispatch1562, OfficialError, match_streets
+from .proxies import open_route
 from .probe import Prober
 from .telegram import Telegram
 
@@ -25,11 +26,8 @@ log = logging.getLogger("svitlo")
 
 
 async def run(cfg: Config) -> None:
-    async with (
-        httpx.AsyncClient(timeout=20) as http,
-        httpx.AsyncClient(timeout=20, proxy=cfg.official_proxy) as official_http,
-    ):
-        official = AddressOutages(Dispatch1562(official_http), cfg.street, cfg.house)
+    async with httpx.AsyncClient(timeout=20) as http, open_route(cfg.official_proxy, http) as route:
+        official = AddressOutages(Dispatch1562(route), cfg.street, cfg.house)
         try:
             address = await official.resolve()
             log.info("address: %s (street %d, house %d)", address.label, address.street.id, address.house.id)
@@ -59,8 +57,9 @@ async def run(cfg: Config) -> None:
 
 
 async def lookup(street: str, house: str | None) -> int:
-    async with httpx.AsyncClient(timeout=20, proxy=os.environ.get("OFFICIAL_PROXY", "").strip() or None) as http:
-        dispatch = Dispatch1562(http)
+    spec = os.environ.get("OFFICIAL_PROXY", "").strip() or None
+    async with httpx.AsyncClient(timeout=20) as http, open_route(spec, http) as route:
+        dispatch = Dispatch1562(route)
         streets = match_streets((await dispatch.directory()).streets, street)
         if not streets:
             print(f"Вулицю {street!r} не знайдено")

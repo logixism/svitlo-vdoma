@@ -8,6 +8,7 @@ import pytest
 from svitlo import KYIV
 from svitlo.official import (
     AddressError,
+    Direct,
     Dispatch1562,
     House,
     match_house,
@@ -95,7 +96,7 @@ def _transport(requests: list[httpx.Request]) -> httpx.MockTransport:
 async def test_outages_for_resolved_address_filter_by_building_and_type():
     requests: list[httpx.Request] = []
     async with httpx.AsyncClient(transport=_transport(requests)) as http:
-        dispatch = Dispatch1562(http)
+        dispatch = Dispatch1562(Direct(http))
         address = await dispatch.resolve("Дудинської", "4")
         outages = await dispatch.active_power_outages(address, datetime(2026, 12, 8, 14, 0, tzinfo=KYIV))
 
@@ -111,4 +112,4 @@ async def test_outages_for_resolved_address_filter_by_building_and_type():
 async def test_unknown_house_is_an_address_error():
     async with httpx.AsyncClient(transport=_transport([])) as http:
         with pytest.raises(AddressError, match="no house"):
-            await Dispatch1562(http).resolve("Дудинської", "999")
+            await Dispatch1562(Direct(http)).resolve("Дудинської", "999")

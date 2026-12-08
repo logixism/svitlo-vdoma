@@ -19,7 +19,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlencode
 
 import httpx
@@ -29,6 +29,7 @@ from . import KYIV
 BASE = "https://1562.kharkivrada.gov.ua"
 LIST_PAGE = f"{BASE}/perelik-vsi/"
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; svitlo-vdoma/0.1)", "Referer": LIST_PAGE}
+HOUSES_URL = f"{BASE}/ajax/inform/InformGetSkyscraper.php"
 POWER_GROUP = "Енергопостачання"
 DIRECTORY_TTL = timedelta(hours=12)
 
@@ -211,22 +212,36 @@ def match_house(houses: list[House], query: str) -> House | None:
 # Client
 
 
-class Dispatch1562:
+class Route(Protocol):
+    """How requests reach 1562: directly, or through a proxy (see ``svitlo.proxies``)."""
+
+    async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response: ...
+
+
+class Direct:
     def __init__(self, http: httpx.AsyncClient) -> None:
         self._http = http
+
+    async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        return await self._http.request(method, url, **kwargs)
+
+
+class Dispatch1562:
+    def __init__(self, route: Route) -> None:
+        self._route = route
         self._directory: Directory | None = None
         self._loaded_at: datetime | None = None
 
     async def directory(self) -> Directory:
         now = datetime.now(KYIV)
         if self._directory is None or self._loaded_at is None or now - self._loaded_at > DIRECTORY_TTL:
-            resp = await self._http.get(LIST_PAGE, headers=HEADERS)
+            resp = await self._route.request("GET", LIST_PAGE, headers=HEADERS)
             resp.raise_for_status()
             self._directory, self._loaded_at = parse_directory(resp.text), now
         return self._directory
 
     async def houses(self, street: Street) -> list[House]:
-        resp = await self._http.post(f"{BASE}/ajax/inform/InformGetSkyscraper.php", data={"id": street.id}, headers=HEADERS)
+        resp = await self._route.request("POST", HOUSES_URL, data={"id": street.id}, headers=HEADERS)
         resp.raise_for_status()
         return parse_houses(resp.text)
 
@@ -259,7 +274,7 @@ class Dispatch1562:
             *(("InformType[]", t) for t in directory.power_types),
         ]
         payload = {"data": urlencode(form), "rn": "0", "all": "1", "isFrame": "", "hr": "1", "ls": "0", "conf": "0", "frameJeoId": "0"}
-        resp = await self._http.post(f"{BASE}/ajax/inform/informList-v2.php", data=payload, headers=HEADERS)
+        resp = await self._route.request("POST", f"{BASE}/ajax/inform/informList-v2.php", data=payload, headers=HEADERS)
         resp.raise_for_status()
         found = parse_announcements(resp.text)
         return sorted(found, key=lambda a: a.start or datetime.min.replace(tzinfo=KYIV), reverse=True)

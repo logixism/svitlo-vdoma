@@ -23,7 +23,7 @@ class Config:
     on_time_tolerance: timedelta
     official_poll_interval: timedelta
     state_file: Path
-    # 1562 answers only Ukrainian visitors: from abroad its requests go through this proxy.
+    # 1562 answers only Ukrainian visitors: "auto" (free proxy pool) or a proxy URL for abroad.
     official_proxy: str | None
 
     @classmethod
