@@ -7,6 +7,8 @@ driven from a Telegram *user* account (Telethon); ``svitlo login`` makes the ses
 
 The bot works by buttons whose callback data is JSON, ``{"action": "click_addr", "payload": 475127}``:
 
+- First use of an account: every message gets "Выбор языка" (``click_ua``), then "Ознакомьтесь с
+  правилами" (``click_read_rules``), then a welcome and the main menu.
 - ``/info``: the main menu; ``click_list_arrds`` lists the saved addresses ("Список адрес"), one
   ``click_addr`` button each, plus ``click_add_arrd``.
 - ``click_addr``: "Дії з адресою", with ``click_addr_ppr`` (check) and ``click_addr_del``.
@@ -59,6 +61,8 @@ BOT = "Kharkiv1562Bot"
 REPORT_MARK = "⚡увага"
 SAVED_MARK = "Адреса збережена"
 NO_STREETS_MARK = "Немає вулиць"
+# First use of an account: the language, then the rules.
+ONBOARDING = ("click_ua", "click_read_rules")
 REPLY_TIMEOUT = 45.0
 # House numbers come in several messages a second or so apart: the list is complete after this pause.
 HOUSES_QUIET = 5.0
@@ -388,7 +392,19 @@ class Bot1562:
     async def _addresses(self) -> BotMessage:
         self._chat.drain()
         await self._chat.send("/info")
-        menu = await self._wait(lambda m: m.button("click_list_arrds") is not None, "main menu")
+        for _ in range(len(ONBOARDING) + 1):
+            msg = await self._wait(
+                lambda m: m.button("click_list_arrds") is not None or any(m.button(a) for a in ONBOARDING), "main menu"
+            )
+            step = next((b for a in ONBOARDING if (b := msg.button(a)) is not None), None)
+            if step is None:
+                break
+            log.info("1562 bot: first use, pressing %r", step.text)
+            self._chat.drain()
+            await self._chat.click(msg.id, step.data)
+        else:
+            raise OfficialError("1562 bot: keeps asking for the language and the rules")
+        menu = msg
         self._chat.drain()
         await self._chat.click(menu.id, _data(menu, "click_list_arrds"))
         return await self._wait(lambda m: m.button("click_add_arrd") is not None, "address list")

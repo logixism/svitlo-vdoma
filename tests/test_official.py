@@ -95,6 +95,7 @@ class FakeBot:
         self._inbox: asyncio.Queue[BotMessage] = asyncio.Queue()
         self._ids = 1000
         self._street_prompt = False
+        self.new_account = False  # language and rules first, whatever is sent
 
     def _post(self, text: str, *buttons: Button) -> None:
         self._ids += 1
@@ -109,11 +110,16 @@ class FakeBot:
             _button("🏠Головне меню", "click_home"),
         )
 
+    def _menu(self) -> None:
+        self._post("🏠 Головне меню:", _button("ℹ Довідка", "click_info"), _button("🏰Мої адреси", "click_list_arrds"))
+
     async def send(self, text: str) -> None:
         self.sent.append(text)
-        if text == "/info":
+        if self.new_account:
+            self._post("Выбор языка", _button("Украинский", "click_ua"))
+        elif text == "/info":
             self._street_prompt = False
-            self._post("🏠 Головне меню:", _button("ℹ Довідка", "click_info"), _button("🏰Мої адреси", "click_list_arrds"))
+            self._menu()
         elif self._street_prompt and self.STREET.lower().startswith(f"проспект {text.lower()}"):
             self._post("Список вулиць. Зробіть вибір", _button(self.STREET, "click_street", 200631))
         elif self._street_prompt:
@@ -131,7 +137,14 @@ class FakeBot:
         self.pushes.clear()
         if action in self.silent:
             return
-        if action == "click_list_arrds":
+        if action == "click_ua":
+            self._post("⌨ клавіатура змінена")
+            self._post("Ознакомьтесь с правилами", _button("Правила", "click_show_rules"), _button("З правилами ознайомлені👍", "click_read_rules"))
+        elif action == "click_read_rules":
+            self.new_account = False
+            self._post("Вітаю!\nДля перевірки відключень натисніть кнопку «🏰Мої адреси»")
+            self._menu()
+        elif action == "click_list_arrds":
             self._list()
         elif action == "click_addr":
             label = next(label for label, p in self.saved.items() if p == payload)
@@ -189,6 +202,13 @@ async def test_missing_address_is_saved_in_the_bot_first():
     assert fake.sent == ["/info", "Аерокосмічний"]
     assert ("click_addr_id", 159604) in fake.clicks  # 176, к.10, from the second page of houses
     assert await source.current(AT) is None
+
+
+async def test_new_account_accepts_language_and_rules_first():
+    fake = FakeBot(SAVED, REPORTS)
+    fake.new_account = True
+    assert await bot(fake, "Аерокосмічний", "177").current(AT) == GRID
+    assert [action for action, _ in fake.clicks[:2]] == ["click_ua", "click_read_rules"]
 
 
 async def test_unknown_street_is_an_address_error():
