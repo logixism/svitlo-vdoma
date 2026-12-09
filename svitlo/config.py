@@ -23,12 +23,17 @@ class Config:
     on_time_tolerance: timedelta
     official_poll_interval: timedelta
     state_file: Path
-    # 1562 answers only Ukrainian visitors: "auto" (free proxy pool) or a proxy URL for abroad.
-    official_proxy: str | None
+    # A Telegram user account that talks to the 1562 bot (svitlo login).
+    api_id: int
+    api_hash: str
+    session: str
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> "Config":
-        required = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TARGET_HOST", "ADDRESS_STREET", "ADDRESS_HOUSE")
+        required = (
+            "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TARGET_HOST", "ADDRESS_STREET", "ADDRESS_HOUSE",
+            "TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_SESSION",
+        )
         missing = [name for name in required if not env.get(name, "").strip()]
         if missing:
             raise ConfigError(f"missing env: {', '.join(missing)}")
@@ -50,6 +55,8 @@ class Config:
             if not part.isdigit() or not 0 < int(part) < 65536:
                 raise ConfigError(f"TARGET_TCP_PORTS: bad port {part!r}")
             ports.append(int(part))
+        if not env["TELEGRAM_API_ID"].strip().isdigit():
+            raise ConfigError(f"TELEGRAM_API_ID must be a number, got {env['TELEGRAM_API_ID']!r}")
 
         return cls(
             bot_token=env["TELEGRAM_BOT_TOKEN"].strip(),
@@ -64,5 +71,7 @@ class Config:
             on_time_tolerance=timedelta(minutes=number("ON_TIME_TOLERANCE_MINUTES", 10, 0)),
             official_poll_interval=timedelta(seconds=number("OFFICIAL_POLL_SECONDS", 120, 30)),
             state_file=Path(env.get("STATE_FILE", "").strip() or "state.json"),
-            official_proxy=env.get("OFFICIAL_PROXY", "").strip() or None,
+            api_id=int(env["TELEGRAM_API_ID"].strip()),
+            api_hash=env["TELEGRAM_API_HASH"].strip(),
+            session=env["TELEGRAM_SESSION"].strip(),
         )

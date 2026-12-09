@@ -9,18 +9,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-import httpx
-
 from . import messages
 from .official import AddressError, Announcement, OfficialError
-from .proxies import ProxiesFailed
 from .telegram import TelegramError
 
 log = logging.getLogger(__name__)
 
-# A slow official source (free proxies) must not hold up the pings for long.
+# The bot answers in about 15 s; pings must not wait much longer than that.
 OFFICIAL_DEADLINE = 90.0
-FAILED, PROXIES = "failed", "proxies"
 
 
 class OfficialSource(Protocol):
@@ -42,8 +38,6 @@ class State:
     official: Announcement | None = None
     # False when the outage was already on at the very first start: off_since is when it was found.
     observed: bool = True
-    # No official data because every Ukrainian proxy failed (not because nothing was announced).
-    proxies_failed: bool = False
 
     @classmethod
     def load(cls, path: Path) -> State | None:
@@ -56,7 +50,6 @@ class State:
             message_id=data.get("message_id"),
             official=Announcement.from_dict(data["official"]) if data.get("official") else None,
             observed=data.get("observed", True),
-            proxies_failed=data.get("proxies_failed", False),
         )
 
     def save(self, path: Path) -> None:
@@ -65,7 +58,6 @@ class State:
             "message_id": self.message_id,
             "official": self.official.to_dict() if self.official else None,
             "observed": self.observed,
-            "proxies_failed": self.proxies_failed,
         }
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
@@ -132,10 +124,8 @@ class Monitor:
     async def _went_off(self, since: datetime, at: datetime) -> None:
         self._streak = 0
         self._official_checked = at
-        official, failure = await self._fetch_official(at)
-        self.state = State(
-            off_since=since, official=official, observed=not self._first_run, proxies_failed=failure == PROXIES
-        )
+        official = await self._fetch_official(at)
+        self.state = State(off_since=since, official=official, observed=not self._first_run)
         self._first_run = False
         self.state.save(self._state_path)
         log.info("power off since %s, official: %s", since.isoformat(), official)
@@ -148,39 +138,28 @@ class Monitor:
 
     async def _came_back(self, restored: datetime, at: datetime) -> None:
         self._streak = 0
-        found, failure = await self._fetch_official(at)
-        official = found or self.state.official
-        proxies_failed = official is None and failure == PROXIES
+        official = await self._fetch_official(at) or self.state.official
         since = self.state.off_since or restored
         observed = self.state.observed
         self.state = State()
         self.state.save(self._state_path)
         log.info("power back at %s after %s", restored.isoformat(), restored - since)
         try:
-            text = messages.power_on(since, restored, official, self._tolerance, observed, proxies_failed)
+            text = messages.power_on(since, restored, official, self._tolerance, observed)
             await self._notifier.send(text)
         except TelegramError:
             log.exception("could not report the restore")
 
     async def _refresh_official(self, at: datetime) -> None:
-        """While power is off, pick up an announcement posted late, a new planned end, or a proxy outage."""
+        """While power is off, pick up an announcement posted late or a new planned end."""
         if self.state.off_since is None or (self._official_checked is not None and at - self._official_checked < self._poll):
             return
         self._official_checked = at
-        found, failure = await self._fetch_official(at)
-        if failure is not None:
-            if failure != PROXIES or self.state.official is not None or self.state.proxies_failed:
-                return
-            self.state.proxies_failed = True
-        elif found is None:
-            if not self.state.proxies_failed:
-                return
-            self.state.proxies_failed = False  # reachable again, and nothing is announced
-        elif found == self.state.official:
+        found = await self._fetch_official(at)
+        if found is None or found == self.state.official:
             return
-        else:
-            self.state.official, self.state.proxies_failed = found, False
-        log.info("official info updated: %s (proxies failed: %s)", self.state.official, self.state.proxies_failed)
+        self.state.official = found
+        log.info("official info updated: %s", found)
         self.state.save(self._state_path)
         if self.state.message_id is not None:
             try:
@@ -191,19 +170,13 @@ class Monitor:
     def _off_text(self) -> str:
         assert self.state.off_since is not None
         s = self.state
-        return messages.power_off(s.off_since, s.official, s.observed, s.proxies_failed)
+        return messages.power_off(s.off_since, s.official, s.observed)
 
-    async def _fetch_official(self, at: datetime) -> tuple[Announcement | None, str | None]:
-        """``(announcement, failure)``; failure is None, ``FAILED`` or ``PROXIES``.
-
-        Never longer than ``OFFICIAL_DEADLINE``: pings wait for it.
-        """
+    async def _fetch_official(self, at: datetime) -> Announcement | None:
+        """None when nothing is announced or the source failed. Never longer than ``OFFICIAL_DEADLINE``: pings wait for it."""
         try:
             async with asyncio.timeout(OFFICIAL_DEADLINE):
-                return await self._official.current(at), None
-        except ProxiesFailed as exc:
-            log.warning("official source unreachable: %s", exc)
-            return None, PROXIES
-        except (httpx.HTTPError, OfficialError, AddressError, TimeoutError) as exc:
+                return await self._official.current(at)
+        except (OfficialError, AddressError, TimeoutError) as exc:
             log.warning("official source unavailable: %s", exc or type(exc).__name__)
-            return None, FAILED
+            return None

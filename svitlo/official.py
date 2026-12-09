@@ -1,80 +1,83 @@
-"""Kharkiv city dispatch service 1562 (https://1562.kharkivrada.gov.ua): outages per building.
+"""Official outages for one building from the Kharkiv 1562 city bot, @Kharkiv1562Bot.
 
-АТ «Харківобленерго» and the building network operators post their outages there, building by
-building, with the start time and the planned end ("Заплановано"). No captcha, no auth:
+The bot belongs to КП «Міський інформаційний центр» and reports what АТ «Харківобленерго» and the
+building network operators post to the 1562 dispatch service, building by building. Unlike the 1562
+site (Cloudflare, Ukrainian visitors only) it answers from anywhere. Bots can't read bots, so it is
+driven from a Telegram *user* account (Telethon); ``svitlo login`` makes the session.
 
-- ``GET /perelik-vsi/``: the list page. It embeds every street of Kharkiv (``source: [{id, name}]``),
-  the service groups (``<select id="ServiceGroup">``) and which announcement types each operator
-  posts per group (``var InformType = {operator: {group: [type, ...]}}``).
-- ``POST /ajax/inform/InformGetSkyscraper.php`` with ``id=<street id>``: the buildings of a
-  street as a script, ``{id: "53365", name: "4"}``.
-- ``POST /ajax/inform/informList-v2.php``: announcements as HTML cards; ``data`` is the filter
-  form, url-encoded (street, building, "active only", types).
+The bot works by buttons whose callback data is JSON, ``{"action": "click_addr", "payload": 475127}``:
+
+- ``/info``: the main menu; ``click_list_arrds`` lists the saved addresses ("Список адрес"), one
+  ``click_addr`` button each, plus ``click_add_arrd``.
+- ``click_addr``: "Дії з адресою", with ``click_addr_ppr`` (check) and ``click_addr_del``.
+- ``click_addr_ppr``: the callback query is never answered (it times out); the report comes as a new
+  message about 15 s later, every utility of the building, blocks separated by blank lines::
+
+      ⚡увага❕
+
+      🏠проспект Аерокосмічний, буд 177😢
+
+      🔩АТ "Харківобленерго"
+
+      з 13:23 ср 9 гру 2026
+      по 19:45 ср 9 гру 2026
+      🔨аварія
+      🔧Аварійне відключення мереж АТ ”Харківобленерго”
+      Aварійне відключення
+      ♽з 13:50 ср 9 гру 2026
+
+  or "Немає зареєстрованих планових, аварійних робіт за адресою 👍".
+- Adding: ``click_add_arrd`` asks for the street, searched by the start of its name ("Немає вулиць з
+  початком …" if none); ``click_street`` buttons; ``click_addr_id`` buttons with the house numbers,
+  over several messages; "✔ Відмінно! Адреса збережена" and the list again.
+
+Buttons of old messages keep working, so after the first lookup a check is a single callback.
 """
 
 from __future__ import annotations
 
 import asyncio
-import html
+import contextlib
 import json
+import logging
 import re
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol
-from urllib.parse import urlencode
 
-import httpx
+from telethon import TelegramClient, events
+from telethon.errors import BotResponseTimeoutError, RPCError
+from telethon.sessions import StringSession
+from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
 
 from . import KYIV
 
-BASE = "https://1562.kharkivrada.gov.ua"
-LIST_PAGE = f"{BASE}/perelik-vsi/"
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; svitlo-vdoma/0.1)", "Referer": LIST_PAGE}
-HOUSES_URL = f"{BASE}/ajax/inform/InformGetSkyscraper.php"
-POWER_GROUP = "Енергопостачання"
-DIRECTORY_TTL = timedelta(hours=12)
+log = logging.getLogger(__name__)
+
+BOT = "Kharkiv1562Bot"
+REPORT_MARK = "⚡увага"
+SAVED_MARK = "Адреса збережена"
+NO_STREETS_MARK = "Немає вулиць"
+REPLY_TIMEOUT = 45.0
+# House numbers come in several messages a second or so apart: the list is complete after this pause.
+HOUSES_QUIET = 5.0
 
 
 class OfficialError(Exception):
-    """The site answered with something we can't read."""
+    """The bot is unreachable or answered something we can't read."""
 
 
 class AddressError(Exception):
-    """The configured address is not in the 1562 directory."""
+    """The configured address is not in the bot's directory."""
 
 
-@dataclass(frozen=True)
-class Street:
-    id: int
-    name: str
-
-
-@dataclass(frozen=True)
-class House:
-    id: int
-    name: str
-
-
-@dataclass(frozen=True)
-class Address:
-    street: Street
-    house: House
-
-    @property
-    def label(self) -> str:
-        return f"{self.street.name.split(',')[0]}, {self.house.name}"
-
-
-@dataclass(frozen=True)
-class Directory:
-    streets: tuple[Street, ...]
-    power_group: str
-    power_types: tuple[str, ...]
+class SessionError(Exception):
+    """The Telegram user session is not logged in."""
 
 
 @dataclass(frozen=True)
 class Announcement:
-    id: int
     title: str
     kind: str
     start: datetime | None
@@ -82,7 +85,6 @@ class Announcement:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "id": self.id,
             "title": self.title,
             "kind": self.kind,
             "start": self.start.isoformat() if self.start else None,
@@ -92,7 +94,6 @@ class Announcement:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Announcement:
         return cls(
-            id=int(data["id"]),
             title=data["title"],
             kind=data.get("kind", ""),
             start=datetime.fromisoformat(data["start"]) if data.get("start") else None,
@@ -100,74 +101,72 @@ class Announcement:
         )
 
 
-# Parsing
+# Reports
 
-_STREETS_RE = re.compile(r"source:\s*(\[\{.*?\}\])\s*,\s*autoSelect", re.S)
-_INFORM_TYPES_RE = re.compile(r"var\s+InformType\s*=\s*(\{.*?\});", re.S)
-_GROUP_SELECT_RE = re.compile(r'<select[^>]*id="ServiceGroup"[^>]*>(.*?)</select>', re.S)
-_OPTION_RE = re.compile(r'<option[^>]*value="([^"]*)"[^>]*>(.*?)</option>', re.S)
-_HOUSE_RE = re.compile(r'\{id:\s*"(\d+)",\s*name:\s*"([^"]*)"\}')
-_CARD_RE = re.compile(r'id="infoId(\d+)"')
-_H5_RE = re.compile(r"<h5[^>]*>(.*?)</h5>", re.S)
-_KIND_RE = re.compile(r"<span[^>]*>(.*?)</span>", re.S)
-_START_RE = re.compile(r"Початок:?\s*(\d{2}\.\d{2}\.\d{2,4}\s+\d{1,2}:\d{2})")
-_PLANNED_RE = re.compile(r"Заплановано:?\s*(\d{2}\.\d{2}\.\d{2,4}\s+\d{1,2}:\d{2})")
-_TAG_RE = re.compile(r"<[^>]+>")
+_MONTHS = {m: i for i, m in enumerate(("січ", "лют", "бер", "кві", "тра", "чер", "лип", "сер", "вер", "жов", "лис", "гру"), 1)}
+# "з 13:23 ср 9 гру 2026": weekday and month abbreviated.
+_WHEN_RE = re.compile(r"(з|по)\s+(\d{1,2}):(\d{2})\s+\S+\s+(\d{1,2})\s+(\w+)\.?\s+(\d{4})")
+_TRAILING_EMOJI_RE = re.compile(r"[^\w).]+$")
 
 
-def _text(markup: str) -> str:
-    return " ".join(html.unescape(_TAG_RE.sub(" ", markup)).split())
+@dataclass
+class _Block:
+    operator: str
+    title: str = ""
+    kind: str = ""
+    start: datetime | None = None
+    end: datetime | None = None
+
+    @property
+    def is_power(self) -> bool:
+        """Kharkivoblenergo's grid or a building's wiring ("…будинкових електромереж"), not hot water."""
+        return "обленерго" in self.operator.lower() or "електр" in self.title.lower()
 
 
-def parse_directory(page: str) -> Directory:
-    streets_match = _STREETS_RE.search(page)
-    types_match = _INFORM_TYPES_RE.search(page)
-    groups_match = _GROUP_SELECT_RE.search(page)
-    if not (streets_match and types_match and groups_match):
-        raise OfficialError("1562: the list page has changed (streets, groups or types not found)")
-    streets = tuple(Street(int(s["id"]), s["name"]) for s in json.loads(streets_match.group(1)))
-    group = next((value for value, label in _OPTION_RE.findall(groups_match.group(1)) if _text(label) == POWER_GROUP), None)
-    if group is None:
-        raise OfficialError(f"1562: no {POWER_GROUP!r} service group")
-    by_operator: dict[str, dict[str, list[str]]] = json.loads(types_match.group(1))
-    types = sorted({t for groups in by_operator.values() for t in groups.get(group, [])}, key=int)
-    if not types:
-        raise OfficialError("1562: no announcement types for electricity")
-    return Directory(streets, group, tuple(types))
+def _when(match: re.Match[str]) -> datetime:
+    _, hour, minute, day, month, year = match.groups()
+    number = _MONTHS.get(month.lower()[:3])
+    if number is None:
+        raise OfficialError(f"1562 bot: unknown month {month!r}")
+    return datetime(int(year), number, int(day), int(hour), int(minute), tzinfo=KYIV)
 
 
-def parse_houses(script: str) -> list[House]:
-    return [House(int(i), name) for i, name in _HOUSE_RE.findall(script)]
+def parse_report(text: str) -> list[tuple[str, list[Announcement]]]:
+    """``(address as the bot writes it, its electricity announcements)`` for each address in a report."""
+    found: list[tuple[str, list[_Block]]] = []
+    for raw in text.splitlines():
+        line = raw.strip().replace("\ufe0f", "")
+        blocks = found[-1][1] if found else None
+        block = blocks[-1] if blocks else None
+        if line.startswith("🏠"):
+            found.append((_TRAILING_EMOJI_RE.sub("", line[1:]).strip(), []))
+        elif blocks is None:
+            continue
+        elif line.startswith("🔩"):
+            blocks.append(_Block(operator=line[1:].strip()))
+        elif block is None:
+            continue
+        elif line.startswith("🔧"):
+            block.title = line[1:].strip()
+        elif line.startswith(("🔨", "⚙")):
+            block.kind = line[1:].strip()
+        elif (when := _WHEN_RE.fullmatch(line)) is not None:
+            if when.group(1) == "з":
+                block.start = _when(when)
+            else:
+                block.end = _when(when)
+    return [
+        (label, [Announcement(b.title, b.kind, b.start, b.end) for b in blocks if b.is_power]) for label, blocks in found
+    ]
 
 
-def _when(raw: str) -> datetime:
-    raw = " ".join(raw.split())
-    fmt = "%d.%m.%y %H:%M" if len(raw.split()[0]) == 8 else "%d.%m.%Y %H:%M"
-    return datetime.strptime(raw, fmt).replace(tzinfo=KYIV)
+def active(found: list[Announcement], at: datetime) -> Announcement | None:
+    """The announcement in effect at ``at``: the latest one already started (overdue ones still count)."""
+    started = [a for a in found if a.start is None or a.start <= at]
+    return max(started, key=lambda a: a.start or datetime.min.replace(tzinfo=KYIV), default=None)
 
 
-def parse_announcements(markup: str) -> list[Announcement]:
-    cards = list(_CARD_RE.finditer(markup))
-    found = []
-    for card, following in zip(cards, [*cards[1:], None]):
-        block = markup[card.start() : following.start() if following else len(markup)]
-        h5 = _H5_RE.search(block)
-        kind = _KIND_RE.search(h5.group(1)) if h5 else None
-        title = _text(_KIND_RE.sub("", h5.group(1))) if h5 else ""
-        start, planned = _START_RE.search(block), _PLANNED_RE.search(block)
-        found.append(
-            Announcement(
-                id=int(card.group(1)),
-                title=title,
-                kind=_text(kind.group(1)).lstrip("~ ").strip() if kind else "",
-                start=_when(start.group(1)) if start else None,
-                planned_end=_when(planned.group(1)) if planned else None,
-            )
-        )
-    return found
-
-
-# Address matching
+# Addresses
 
 _STREET_TYPES = {
     "вул", "вулиця", "просп", "проспект", "пр", "пров", "провулок", "пл", "площа", "бульв", "бульвар",
@@ -177,126 +176,292 @@ _STREET_TYPES = {
 _APOSTROPHES = str.maketrans({"’": "'", "ʼ": "'", "`": "'", "´": "'", "‘": "'"})
 # Latin letters that look like Cyrillic ones in house numbers: "10a" -> "10а".
 _HOUSE_LETTERS = str.maketrans("abcehikmoptxy", "авсенікмортху")
+# "проспект Аерокосмічний , буд 176К10" (saved address), "проспект Аерокосмічний, буд 176 кор.10" (report).
+_LABEL_RE = re.compile(r"(.*?)\s*,\s*буд\.?\s*(.+)")
+
+
+def _street_words(name: str) -> list[str]:
+    """``"Аерокосмічний просп., м.Харків"`` and ``"проспект Аерокосмічний(Гагаріна)"`` -> ``["Аерокосмічний"]``."""
+    name = re.sub(r"\(.*?\)", " ", name.split(",")[0]).translate(_APOSTROPHES).replace(".", " ")
+    return [word for word in name.split() if word.lower() not in _STREET_TYPES]
 
 
 def street_key(name: str) -> str:
-    name = name.split(",")[0].lower().translate(_APOSTROPHES).replace(".", " ")
-    return " ".join(word for word in name.split() if word not in _STREET_TYPES)
+    return " ".join(_street_words(name)).lower()
 
 
 def house_key(name: str) -> str:
-    """``"176 Kop.10"`` (sic, Latin), ``"176 корп. 10"`` and ``"176 к10"`` are the same building."""
-    key = re.sub(r"(?:корпус|корп|кор)\.?", "к", name.lower().translate(_HOUSE_LETTERS))
-    return re.sub(r"[\s\-.]", "", key)
+    """``"176 Kop.10"`` (sic, Latin), ``"176, к.10"``, ``"176 кор.10"`` and ``"176К10"`` are the same building."""
+    key = re.sub(r"(?:корпус|корп|кор|к)\.?", "к", name.lower().translate(_HOUSE_LETTERS))
+    return re.sub(r"[\s\-.,]", "", key)
 
 
-def match_streets(streets: tuple[Street, ...] | list[Street], query: str) -> list[Street]:
-    """Streets for ``query``: the exact name if there is one, else every street containing it."""
-    key = street_key(query)
-    if not key:
-        return []
-    exact = [s for s in streets if street_key(s.name) == key]
-    return exact or [s for s in streets if key in street_key(s.name)]
-
-
-def match_house(houses: list[House], query: str) -> House | None:
-    """The house named ``query``; "176/10" also finds "176 корп. 10" when there is no 176/10."""
+def match_house(names: list[str], query: str) -> str | None:
+    """The house named ``query``; "176/10" also finds "176, к.10" when there is no 176/10."""
     keys = [house_key(query)]
     if (corpus := re.fullmatch(r"\s*([^/]+?)\s*/\s*(\d+)\s*", query)) is not None:
         keys.append(house_key(f"{corpus.group(1)} к{corpus.group(2)}"))
     for key in keys:
-        if (house := next((h for h in houses if house_key(h.name) == key), None)) is not None:
-            return house
+        if (name := next((n for n in names if house_key(n) == key), None)) is not None:
+            return name
     return None
 
 
-# Client
+@dataclass(frozen=True)
+class Address:
+    street: str
+    house: str
+
+    @property
+    def query(self) -> str:
+        """What to type when the bot asks for the street: the name without its type."""
+        return " ".join(_street_words(self.street))
+
+    def matches(self, label: str) -> bool:
+        parts = _LABEL_RE.fullmatch(label.strip())
+        return (
+            parts is not None
+            and street_key(parts.group(1)) == street_key(self.street)
+            and match_house([parts.group(2)], self.house) is not None
+        )
 
 
-class Route(Protocol):
-    """How requests reach 1562: directly, or through a proxy (see ``svitlo.proxies``)."""
-
-    async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response: ...
+# The chat with the bot
 
 
-class Direct:
-    def __init__(self, http: httpx.AsyncClient) -> None:
-        self._http = http
+@dataclass(frozen=True)
+class Button:
+    text: str
+    data: bytes
 
-    async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
-        return await self._http.request(method, url, **kwargs)
+    @property
+    def action(self) -> str:
+        return self._decoded().get("action", "")
 
+    @property
+    def payload(self) -> Any:
+        return self._decoded().get("payload")
 
-class Dispatch1562:
-    def __init__(self, route: Route) -> None:
-        self._route = route
-        self._directory: Directory | None = None
-        self._loaded_at: datetime | None = None
-
-    async def directory(self) -> Directory:
-        now = datetime.now(KYIV)
-        if self._directory is None or self._loaded_at is None or now - self._loaded_at > DIRECTORY_TTL:
-            resp = await self._route.request("GET", LIST_PAGE, headers=HEADERS)
-            resp.raise_for_status()
-            self._directory, self._loaded_at = parse_directory(resp.text), now
-        return self._directory
-
-    async def houses(self, street: Street) -> list[House]:
-        resp = await self._route.request("POST", HOUSES_URL, data={"id": street.id}, headers=HEADERS)
-        resp.raise_for_status()
-        return parse_houses(resp.text)
-
-    async def resolve(self, street_query: str, house_query: str) -> Address:
-        streets = match_streets((await self.directory()).streets, street_query)
-        if not streets:
-            raise AddressError(f"1562: no street matching {street_query!r}")
-        if len(streets) > 1:
-            names = "; ".join(s.name for s in streets[:15])
-            raise AddressError(f"1562: {street_query!r} matches {len(streets)} streets, be more specific: {names}")
-        houses = await self.houses(streets[0])
-        house = match_house(houses, house_query)
-        if house is None:
-            sample = ", ".join(h.name for h in houses[:40])
-            raise AddressError(f"1562: no house {house_query!r} on {streets[0].name}; houses: {sample}")
-        return Address(streets[0], house)
-
-    async def active_power_outages(self, address: Address, now: datetime) -> list[Announcement]:
-        """Electricity announcements in effect for the building, newest first."""
-        directory = await self.directory()
-        today = now.astimezone(KYIV).date()
-        form = [
-            ("from", today.strftime("%Y/%m/%d")),
-            ("to", (today + timedelta(days=30)).strftime("%Y/%m/%d")),
-            ("streetid", str(address.street.id)),
-            ("skyscraperid", str(address.house.id)),
-            ("radio1580works", "1"),  # all works
-            ("radio1580datetype", "2"),  # active now
-            ("ServiceGroup[]", directory.power_group),
-            *(("InformType[]", t) for t in directory.power_types),
-        ]
-        payload = {"data": urlencode(form), "rn": "0", "all": "1", "isFrame": "", "hr": "1", "ls": "0", "conf": "0", "frameJeoId": "0"}
-        resp = await self._route.request("POST", f"{BASE}/ajax/inform/informList-v2.php", data=payload, headers=HEADERS)
-        resp.raise_for_status()
-        found = parse_announcements(resp.text)
-        return sorted(found, key=lambda a: a.start or datetime.min.replace(tzinfo=KYIV), reverse=True)
+    def _decoded(self) -> dict[str, Any]:
+        try:
+            decoded = json.loads(self.data)
+        except ValueError:
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
 
 
-class AddressOutages:
-    """Official outages for one configured address; the address is resolved on first use."""
+@dataclass(frozen=True)
+class BotMessage:
+    id: int
+    text: str
+    buttons: tuple[Button, ...] = field(default=())
 
-    def __init__(self, dispatch: Dispatch1562, street: str, house: str) -> None:
-        self._dispatch = dispatch
-        self._street = street
-        self._house = house
-        self.address: Address | None = None
-        self._resolving = asyncio.Lock()
+    def button(self, action: str) -> Button | None:
+        return next((b for b in self.buttons if b.action == action), None)
 
-    async def resolve(self) -> Address:
-        async with self._resolving:  # startup check and first outage may ask at once
-            if self.address is None:
-                self.address = await self._dispatch.resolve(self._street, self._house)
-        return self.address
+    def all(self, action: str) -> list[Button]:
+        return [b for b in self.buttons if b.action == action]
+
+
+class Chat(Protocol):
+    """The private chat with the bot: what we send and what it posts."""
+
+    async def send(self, text: str) -> None: ...
+
+    async def click(self, message_id: int, data: bytes) -> None: ...
+
+    async def receive(self) -> BotMessage: ...
+
+    def drain(self) -> None:
+        """Forget what the bot posted so far: only replies to the next action count."""
+
+
+class TelethonChat:
+    """``Chat`` over a connected, logged-in Telethon client."""
+
+    def __init__(self, client: TelegramClient) -> None:
+        self._client = client
+        self._inbox: asyncio.Queue[BotMessage] = asyncio.Queue()
+        self._peer: Any = None
+
+    async def open(self) -> None:
+        try:
+            self._peer = await self._client.get_input_entity(BOT)
+        except (RPCError, ConnectionError, ValueError) as exc:
+            raise OfficialError(f"1562 bot: can't reach @{BOT}: {exc}") from exc
+        self._client.add_event_handler(self._on_message, events.NewMessage(chats=self._peer, incoming=True))
+
+    async def _on_message(self, event: events.NewMessage.Event) -> None:
+        msg = event.message
+        buttons = tuple(
+            Button(b.text, b.data) for row in (msg.buttons or []) for b in row if isinstance(getattr(b, "data", None), bytes)
+        )
+        self._inbox.put_nowait(BotMessage(msg.id, msg.raw_text or "", buttons))
+
+    async def send(self, text: str) -> None:
+        try:
+            await self._client.send_message(self._peer, text)
+        except (RPCError, ConnectionError) as exc:
+            raise OfficialError(f"1562 bot: sending failed: {exc}") from exc
+
+    async def click(self, message_id: int, data: bytes) -> None:
+        try:
+            await self._client(GetBotCallbackAnswerRequest(peer=self._peer, msg_id=message_id, data=data))
+        except BotResponseTimeoutError:
+            pass  # the bot never answers the query itself; its reply is a new message
+        except (RPCError, ConnectionError) as exc:
+            raise OfficialError(f"1562 bot: button failed: {exc}") from exc
+
+    async def receive(self) -> BotMessage:
+        return await self._inbox.get()
+
+    def drain(self) -> None:
+        while not self._inbox.empty():
+            self._inbox.get_nowait()
+
+
+class Bot1562:
+    """Official outages for one address; the address is found (or saved) in the bot on first use."""
+
+    def __init__(
+        self, chat: Chat, address: Address, *, reply_timeout: float = REPLY_TIMEOUT, houses_quiet: float = HOUSES_QUIET
+    ) -> None:
+        self._chat = chat
+        self.address = address
+        self._reply_timeout = reply_timeout
+        self._houses_quiet = houses_quiet
+        self._check: tuple[int, bytes] | None = None  # the address's "check" button: message id, data
+        self.label: str | None = None
+        self._lock = asyncio.Lock()  # one dialog at a time: the startup check and an outage may ask at once
+
+    async def resolve(self) -> str:
+        """How the bot names the address; saves it in the bot first if needed."""
+        async with self._lock:
+            await self._resolve()
+            assert self.label is not None
+            return self.label
+
+    async def outages(self) -> list[Announcement]:
+        async with self._lock:
+            await self._resolve()
+            assert self._check is not None
+            self._chat.drain()
+            try:
+                await self._chat.click(*self._check)
+            except OfficialError:
+                self._check = None  # look the button up again next time
+                raise
+            report = await self._wait(self._is_our_report, "outage report")
+            return next(found for label, found in parse_report(report.text) if self.address.matches(label))
 
     async def current(self, at: datetime) -> Announcement | None:
-        found = await self._dispatch.active_power_outages(await self.resolve(), at)
-        return found[0] if found else None
+        return active(await self.outages(), at)
+
+    def _is_our_report(self, msg: BotMessage) -> bool:
+        return msg.text.startswith(REPORT_MARK) and any(self.address.matches(label) for label, _ in parse_report(msg.text))
+
+    async def _resolve(self) -> None:
+        if self._check is not None:
+            return
+        listing = await self._addresses()
+        saved = self._saved(listing)
+        if saved is None:
+            listing = await self._add(listing)
+            saved = self._saved(listing)
+            if saved is None:
+                raise AddressError(f"1562 bot: saved {self.address.street}, {self.address.house} but does not list it")
+        self._chat.drain()
+        await self._chat.click(listing.id, saved.data)
+
+        def is_menu(msg: BotMessage) -> bool:
+            check = msg.button("click_addr_ppr")
+            return check is not None and check.payload == saved.payload
+
+        menu = await self._wait(is_menu, "address menu")
+        check = menu.button("click_addr_ppr")
+        assert check is not None
+        self._check, self.label = (menu.id, check.data), saved.text
+
+    def _saved(self, listing: BotMessage) -> Button | None:
+        return next((b for b in listing.all("click_addr") if self.address.matches(b.text)), None)
+
+    async def _addresses(self) -> BotMessage:
+        self._chat.drain()
+        await self._chat.send("/info")
+        menu = await self._wait(lambda m: m.button("click_list_arrds") is not None, "main menu")
+        self._chat.drain()
+        await self._chat.click(menu.id, _data(menu, "click_list_arrds"))
+        return await self._wait(lambda m: m.button("click_add_arrd") is not None, "address list")
+
+    async def _add(self, listing: BotMessage) -> BotMessage:
+        address = self.address
+        log.info("saving %s, %s in the 1562 bot", address.street, address.house)
+        self._chat.drain()
+        await self._chat.click(listing.id, _data(listing, "click_add_arrd"))
+        await self._wait(lambda m: "вулиці" in m.text and not m.buttons, "street prompt")
+        self._chat.drain()
+        await self._chat.send(address.query)
+        streets = await self._wait(lambda m: m.button("click_street") is not None, "streets")
+        choices = streets.all("click_street")
+        exact = [b for b in choices if street_key(b.text) == street_key(address.street)]
+        if len(exact) == 1 or len(choices) == 1:
+            street = (exact or choices)[0]
+        else:
+            names = "; ".join(b.text for b in choices[:15]) or "none"
+            raise AddressError(f"1562 bot: {address.query!r} matches {len(choices)} streets, be more specific: {names}")
+
+        self._chat.drain()
+        await self._chat.click(streets.id, street.data)
+        pages = [await self._wait(lambda m: m.button("click_addr_id") is not None, "house numbers")]
+        while True:
+            try:
+                async with asyncio.timeout(self._houses_quiet):
+                    msg = await self._chat.receive()
+            except TimeoutError:
+                break
+            if msg.button("click_addr_id") is not None:
+                pages.append(msg)
+        houses = {b.text: (page.id, b.data) for page in pages for b in page.all("click_addr_id")}
+        house = match_house(list(houses), address.house)
+        if house is None:
+            sample = ", ".join(list(houses)[:40])
+            raise AddressError(f"1562 bot: no house {address.house!r} on {street.text}; houses: {sample}")
+
+        self._chat.drain()
+        await self._chat.click(*houses[house])
+        await self._wait(lambda m: SAVED_MARK in m.text, "confirmation")
+        return await self._wait(lambda m: m.button("click_add_arrd") is not None, "address list")
+
+    async def _wait(self, wanted: Callable[[BotMessage], bool], what: str) -> BotMessage:
+        """The first message from the bot that is ``wanted``; others (pushes, menus) are skipped."""
+        try:
+            async with asyncio.timeout(self._reply_timeout):
+                while True:
+                    msg = await self._chat.receive()
+                    if wanted(msg):
+                        return msg
+                    if NO_STREETS_MARK in msg.text:
+                        raise AddressError(f"1562 bot: {msg.text}")
+        except TimeoutError:
+            raise OfficialError(f"1562 bot: no {what} in {self._reply_timeout:g} s") from None
+
+
+def _data(msg: BotMessage, action: str) -> bytes:
+    button = msg.button(action)
+    assert button is not None
+    return button.data
+
+
+@contextlib.asynccontextmanager
+async def open_bot(api_id: int, api_hash: str, session: str, address: Address) -> AsyncIterator[Bot1562]:
+    """``Bot1562`` over a Telegram user session; ``SessionError`` if the session is not logged in."""
+    client = TelegramClient(StringSession(session), api_id, api_hash)
+    await client.connect()
+    try:
+        if not await client.is_user_authorized():
+            raise SessionError("TELEGRAM_SESSION is not logged in: run svitlo login")
+        chat = TelethonChat(client)
+        await chat.open()
+        yield Bot1562(chat, address)
+    finally:
+        await client.disconnect()

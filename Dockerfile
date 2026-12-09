@@ -13,4 +13,4 @@ ENV PYTHONUNBUFFERED=1 \
     STATE_FILE=/data/state.json
 VOLUME /data
 
-CMD ["python", "-m", "svitlo"]
+CMD ["svitlo"]
