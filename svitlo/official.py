@@ -111,6 +111,8 @@ _MONTHS = {m: i for i, m in enumerate(("січ", "лют", "бер", "кві", "
 # "з 13:23 ср 9 гру 2026": weekday and month abbreviated.
 _WHEN_RE = re.compile(r"(з|по)\s+(\d{1,2}):(\d{2})\s+\S+\s+(\d{1,2})\s+(\w+)\.?\s+(\d{4})")
 _TRAILING_EMOJI_RE = re.compile(r"[^\w).]+$")
+# "Інші питання ГВ", "ГВ, відсутня електроенергія на джерелі": hot water (гаряче водопостачання).
+_HOT_WATER_RE = re.compile(r"\bГВ\b")
 
 
 @dataclass
@@ -123,8 +125,13 @@ class _Block:
 
     @property
     def is_power(self) -> bool:
-        """Kharkivoblenergo's grid or a building's wiring ("…будинкових електромереж"), not hot water."""
-        return "обленерго" in self.operator.lower() or "електр" in self.title.lower()
+        """Kharkivoblenergo's grid or a building's wiring ("…будинкових електромереж"), never hot water or
+        heating, even when that is off for lack of electricity ("ГВ, відсутня електроенергія на джерелі")."""
+        if "обленерго" in self.operator.lower():
+            return True
+        if "ХТМ" in self.operator or _HOT_WATER_RE.search(self.title):
+            return False
+        return "електр" in self.title.lower()
 
 
 def _when(match: re.Match[str]) -> datetime:

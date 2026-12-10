@@ -41,6 +41,22 @@ def test_report_without_outages():
     assert parse_report(fixture("bot_check_none.txt")) == [("проспект Аерокосмічний, буд 176 кор.10", [])]
 
 
+@pytest.mark.parametrize(
+    ("operator", "title", "kept"),
+    [
+        ('КП "ХТМ"', "ГВ, відсутня електроенергія на джерелі", False),
+        ('КП "Жилкомсервіс"', "ГВ, відсутня електроенергія на джерелі", False),
+        ('КП "ХТМ"', "Відсутня електроенергія", False),
+        ('КП "Жилкомсервіс"', "Аварійні роботи на будинкових електромережах", True),
+        ('АТ "Харківобленерго"', "Аварійне відключення", True),
+    ],
+)
+def test_report_drops_hot_water_off_for_lack_of_electricity(operator, title, kept):
+    report = f"⚡увага❕\n\n🏠проспект Аерокосмічний, буд 177😢\n\n🔩{operator}\n\nз 16:45 чт 10 гру 2026\n🔨аварія\n🔧{title}\n"
+    [(_, found)] = parse_report(report)
+    assert [a.title for a in found] == ([title] if kept else [])
+
+
 def test_report_for_every_saved_address():
     assert parse_report(fixture("bot_check_all.txt")) == [
         ("проспект Аерокосмічний, буд 177", [GRID]),
